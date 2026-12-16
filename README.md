@@ -41,7 +41,7 @@ docker build -t media-library-mcp:dev .
 
 ## Dependencies
 
-Direct dependencies are listed in `requirements.in`. `requirements.txt` is the generated lock file, with hashes, and the image installs it with `--require-hashes`. To update it:
+Direct dependencies are listed in `requirements.in`. `requirements.txt` is the generated lock file, with hashes, and the image installs it with `--require-hashes`. Renovate keeps it up to date (see `renovate.json`). To regenerate it by hand:
 
 ```sh
 uv pip compile requirements.in --generate-hashes --python-version 3.15 --universal -o requirements.txt
