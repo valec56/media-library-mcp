@@ -2,24 +2,56 @@
 
 Read-only MCP server for a Jellyfin, Radarr, and Sonarr media library. It exposes a Streamable HTTP endpoint at `/mcp`, protected by a bearer token.
 
-## Container image
+## Tools
 
-The image is published to `ghcr.io/valec56/media-library-mcp`. Releases are created by pushing a version tag such as `v1.0.0`; the GitHub Actions workflow publishes semver tags and a commit SHA tag.
+| Tool | Purpose |
+| --- | --- |
+| `list_movies(query, limit, offset, only_available)` | Radarr movies, filtered by title substring and availability, paginated. |
+| `list_series(query, limit, offset, only_available)` | Sonarr series, same filters. |
+| `search_jellyfin(query, media_type, limit)` | Jellyfin search (`media_type`: `all`, `movie` or `series`), with watch links when `JELLYFIN_PUBLIC_URL` is set. |
+
+`limit` is capped at 100. No tool modifies the libraries.
 
 ## Configuration
 
 Required environment variables:
 
-- `MCP_HOST`: public hostname used by the MCP server's transport security checks.
-- `MCP_BEARER_TOKEN`: bearer token of at least 32 characters.
+- `MCP_HOST`: public hostname only (for example `mcp.example.com`, no scheme and no port). Used for the Host/Origin checks, so it must match what the reverse proxy forwards.
+- `MCP_BEARER_TOKEN`: shared secret of at least 32 characters. Generate one with `openssl rand -hex 32`.
 - `RADARR_API_KEY`, `SONARR_API_KEY`, `JELLYFIN_API_KEY`: API keys for their respective services.
 
-Optional service URL defaults are `http://radarr:7878`, `http://sonarr:8989`, and `http://jellyfin:8096`. `JELLYFIN_PUBLIC_URL` sets the public playback link base.
+Optional:
 
-## Build locally
+- `RADARR_URL`, `SONARR_URL`, `JELLYFIN_URL`: default to `http://radarr:7878`, `http://sonarr:8989` and `http://jellyfin:8096`.
+- `JELLYFIN_PUBLIC_URL`: base URL of the public Jellyfin web UI, used to build `watch_url`.
+
+## Deployment
+
+The container listens on port `8000` over plain HTTP. The bearer token travels in clear text, so **always put it behind a TLS-terminating reverse proxy**. `/health` is the only unauthenticated endpoint.
+
+Clients must send `Authorization: Bearer <MCP_BEARER_TOKEN>` to `https://<MCP_HOST>/mcp`.
+
+## Container image
+
+The image is published to `ghcr.io/valec56/media-library-mcp`. Releases are created by pushing a version tag such as `v1.0.0`; the GitHub Actions workflow publishes the semver tag and a commit SHA tag.
 
 ```sh
 docker build -t media-library-mcp:dev .
 ```
 
-The container listens on port `8000`; `/health` is an unauthenticated health endpoint.
+## Dependencies
+
+Direct dependencies are listed in `requirements.in`. `requirements.txt` is the generated lock file, with hashes, and the image installs it with `--require-hashes`. To update it:
+
+```sh
+uv pip compile requirements.in --generate-hashes --python-version 3.15 --universal -o requirements.txt
+```
+
+Keep `--python-version` in line with the Python version of the `Dockerfile` base image.
+
+## Tests
+
+```sh
+pip install -r requirements.txt pytest httpx
+python -m pytest tests
+```
