@@ -7,8 +7,15 @@ WORKDIR /app
 
 LABEL org.opencontainers.image.source="https://github.com/valec56/media-library-mcp"
 
+# Apply Debian security fixes published after the base image, then drop pip:
+# the runtime image does not need a package installer.
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY requirements.txt .
-RUN pip install --no-cache-dir --require-hashes -r requirements.txt
+RUN pip install --no-cache-dir --require-hashes -r requirements.txt \
+    && pip uninstall -y pip
 
 COPY server.py .
 
