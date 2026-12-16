@@ -1,65 +1,86 @@
 # Media Library MCP
 
-Read-only MCP server for a Jellyfin, Radarr, and Sonarr media library. It exposes a Streamable HTTP endpoint at `/mcp`, protected by a bearer token.
+A read-only [Model Context Protocol](https://modelcontextprotocol.io/) server for browsing movies and series managed by Radarr and Sonarr, and searching media in Jellyfin. It exposes an authenticated Streamable HTTP endpoint at `/mcp`.
 
-## Tools
+## Features
 
-| Tool | Purpose |
-| --- | --- |
-| `list_movies(query, limit, offset, only_available)` | Radarr movies, filtered by title substring and availability, paginated. |
-| `list_series(query, limit, offset, only_available)` | Sonarr series, same filters. |
-| `search_jellyfin(query, media_type, limit)` | Jellyfin search (`media_type`: `all`, `movie` or `series`), with watch links when `JELLYFIN_PUBLIC_URL` is set. |
+- List and search movies and series, with pagination and optional availability filtering.
+- Search Jellyfin for movies, series, or both, with watch links when configured.
+- Protect the MCP endpoint with a shared bearer token.
+- Expose an unauthenticated `/health` endpoint for container health checks.
 
-`limit` is capped at 100. No tool modifies the libraries.
+All tools are read-only and do not modify your libraries.
+
+## MCP tools
+
+| Tool | Parameters | Description |
+| --- | --- | --- |
+| `list_movies` | `query=""`, `limit=20`, `offset=0`, `only_available=false` | List Radarr movies, optionally matching a title substring and availability. |
+| `list_series` | `query=""`, `limit=20`, `offset=0`, `only_available=false` | List Sonarr series, optionally matching a title substring and availability. |
+| `search_jellyfin` | `query`, `media_type="all"`, `limit=20` | Search Jellyfin; `media_type` can be `all`, `movie`, or `series`. |
+
+The maximum `limit` is 100. List tools return the total number of matching items, the requested offset, and the current page of results.
 
 ## Configuration
 
 Required environment variables:
 
-- `MCP_HOST`: public hostname only (for example `mcp.example.com`, no scheme and no port). Used for the Host/Origin checks, so it must match what the reverse proxy forwards.
-- `MCP_BEARER_TOKEN`: shared secret of at least 32 characters. Generate one with `openssl rand -hex 32`.
-- `RADARR_API_KEY`, `SONARR_API_KEY`, `JELLYFIN_API_KEY`: API keys for their respective services.
+| Variable | Description |
+| --- | --- |
+| `MCP_HOST` | Public hostname used for Host and Origin validation, without a scheme or port (for example, `mcp.example.com`). |
+| `MCP_BEARER_TOKEN` | Shared bearer token, at least 32 bytes long. Generate one with `openssl rand -hex 32`. |
+| `RADARR_API_KEY` | Radarr API key. |
+| `SONARR_API_KEY` | Sonarr API key. |
+| `JELLYFIN_API_KEY` | Jellyfin API key. |
 
-Optional:
+Optional variables:
 
-- `RADARR_URL`, `SONARR_URL`, `JELLYFIN_URL`: default to `http://radarr:7878`, `http://sonarr:8989` and `http://jellyfin:8096`.
-- `JELLYFIN_PUBLIC_URL`: base URL of the public Jellyfin web UI, used to build `watch_url`.
+| Variable | Default | Description |
+| --- | --- | --- |
+| `RADARR_URL` | `http://radarr:7878` | Radarr base URL. |
+| `SONARR_URL` | `http://sonarr:8989` | Sonarr base URL. |
+| `JELLYFIN_URL` | `http://jellyfin:8096` | Jellyfin base URL. |
+| `JELLYFIN_PUBLIC_URL` | unset | Public Jellyfin web UI base URL. When set, search results include `watch_url` links. |
 
 ## Deployment
 
-The container listens on port `8000` over plain HTTP. The bearer token travels in clear text, so **always put it behind a TLS-terminating reverse proxy**. `/health` is the only unauthenticated endpoint.
+The container listens on port `8000` over HTTP. Put it behind a TLS-terminating reverse proxy; bearer tokens must be sent over HTTPS. The `/health` endpoint is the only unauthenticated route.
 
-Clients must send `Authorization: Bearer <MCP_BEARER_TOKEN>` to `https://<MCP_HOST>/mcp`.
+MCP clients connect to `https://<MCP_HOST>/mcp` and send this header:
 
-## Container image
+```http
+Authorization: Bearer <MCP_BEARER_TOKEN>
+```
 
-The image is published to `ghcr.io/valec56/media-library-mcp`. Releases are created by pushing a version tag such as `v1.0.0`; the GitHub Actions workflow publishes the semver tag and a commit SHA tag.
+Build the container locally:
 
 ```sh
 docker build -t media-library-mcp:dev .
 ```
 
-Each published image carries a signed build provenance attestation. Verify it with:
+Version tags (`v*`) trigger a GitHub Actions workflow that scans and publishes the image to `ghcr.io/valec56/media-library-mcp`. Published images include a build provenance attestation. Verify one with:
 
 ```sh
 gh attestation verify oci://ghcr.io/valec56/media-library-mcp:<version> --owner valec56
 ```
 
-The image defines a `HEALTHCHECK` on `/health`. Upstream errors (Radarr, Sonarr, Jellyfin) are logged to stderr with the service name and HTTP status only, never URLs or API keys.
+## Development
 
-## Dependencies
-
-Direct dependencies are listed in `requirements.in`. `requirements.txt` is the generated lock file, with hashes, and the image installs it with `--require-hashes`. Renovate keeps it up to date (see `renovate.json`). To regenerate it by hand:
+Direct dependencies are listed in `requirements.in`; `requirements.txt` is the generated, hash-pinned lock file used by the image. Regenerate it with:
 
 ```sh
 uv pip compile requirements.in --generate-hashes --python-version 3.15 --universal -o requirements.txt
 ```
 
-Keep `--python-version` in line with the Python version of the `Dockerfile` base image.
+Keep `--python-version` aligned with the Python version in the `Dockerfile`.
 
-## Tests
+Run the test suite with:
 
 ```sh
 pip install -r requirements.txt pytest httpx
 python -m pytest tests
 ```
+
+## License
+
+This project is licensed under the MIT License. See [LICENSE](LICENSE) for details.
