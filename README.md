@@ -39,6 +39,14 @@ The image is published to `ghcr.io/valec56/media-library-mcp`. Releases are crea
 docker build -t media-library-mcp:dev .
 ```
 
+Each published image carries a signed build provenance attestation. Verify it with:
+
+```sh
+gh attestation verify oci://ghcr.io/valec56/media-library-mcp:<version> --owner valec56
+```
+
+The image defines a `HEALTHCHECK` on `/health`. Upstream errors (Radarr, Sonarr, Jellyfin) are logged to stderr with the service name and HTTP status only, never URLs or API keys.
+
 ## Dependencies
 
 Direct dependencies are listed in `requirements.in`. `requirements.txt` is the generated lock file, with hashes, and the image installs it with `--require-hashes`. Renovate keeps it up to date (see `renovate.json`). To regenerate it by hand:
