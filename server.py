@@ -1,11 +1,13 @@
-"""Expose en HTTP authentifié les outils de consultation de la médiathèque."""
+"""Expose authenticated HTTP tools for browsing the media library."""
 
 from __future__ import annotations
 
 import hmac
 import json
 import os
+from collections.abc import Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -23,36 +25,63 @@ from starlette.routing import Mount, Route
 def required_env(name: str) -> str:
     value = os.environ.get(name, "").strip()
     if not value:
-        raise RuntimeError(f"La variable {name} doit être configurée.")
+        raise RuntimeError(f"The {name} environment variable must be set.")
     return value
 
 
-MCP_TOKEN = required_env("MCP_BEARER_TOKEN")
+MCP_TOKEN = required_env("MCP_BEARER_TOKEN").encode()
 if len(MCP_TOKEN) < 32:
-    raise RuntimeError("MCP_BEARER_TOKEN doit contenir au moins 32 caractères.")
+    raise RuntimeError("MCP_BEARER_TOKEN must be at least 32 characters long.")
 MCP_HOST = required_env("MCP_HOST").lower()
-
-RADARR_URL = os.environ.get("RADARR_URL", "http://radarr:7878").rstrip("/")
-RADARR_API_KEY = required_env("RADARR_API_KEY")
-SONARR_URL = os.environ.get("SONARR_URL", "http://sonarr:8989").rstrip("/")
-SONARR_API_KEY = required_env("SONARR_API_KEY")
-JELLYFIN_URL = os.environ.get("JELLYFIN_URL", "http://jellyfin:8096").rstrip("/")
-JELLYFIN_API_KEY = required_env("JELLYFIN_API_KEY")
 JELLYFIN_PUBLIC_URL = os.environ.get("JELLYFIN_PUBLIC_URL", "").rstrip("/")
 
+
+@dataclass(frozen=True)
+class Service:
+    """A backend HTTP API, authenticated by an API key sent in a header."""
+
+    url: str
+    key: str
+    header: str
+
+    def get(self, path: str, params: dict[str, Any] | None = None) -> Any:
+        query = urlencode({k: v for k, v in (params or {}).items() if v is not None})
+        url = f"{self.url}/{path.lstrip('/')}" + (f"?{query}" if query else "")
+        request = Request(url, headers={"Accept": "application/json", self.header: self.key})
+        try:
+            with urlopen(request, timeout=15) as response:
+                return json.loads(response.read())
+        except HTTPError as error:
+            raise RuntimeError(f"The media service returned HTTP status {error.code}.") from None
+        except (TimeoutError, URLError, json.JSONDecodeError):
+            raise RuntimeError("The media service is unavailable or returned an invalid response.") from None
+
+
+def service_from_env(name: str, default_url: str, header: str) -> Service:
+    return Service(
+        url=os.environ.get(f"{name}_URL", default_url).rstrip("/"),
+        key=required_env(f"{name}_API_KEY"),
+        header=header,
+    )
+
+
+RADARR = service_from_env("RADARR", "http://radarr:7878", "X-Api-Key")
+SONARR = service_from_env("SONARR", "http://sonarr:8989", "X-Api-Key")
+JELLYFIN = service_from_env("JELLYFIN", "http://jellyfin:8096", "X-Emby-Token")
+
 mcp = MCPServer(
-    "Bibliothèque multimédia",
+    "Media Library",
     instructions=(
-        "Consultation uniquement des films et séries gérés par Radarr et Sonarr, "
-        "avec leur disponibilité et leurs liens de visionnage Jellyfin. "
-        "Aucun outil ne modifie les bibliothèques."
+        "Read-only access to movies and series managed by Radarr and Sonarr, "
+        "including their availability and Jellyfin watch links. "
+        "No tools modify the libraries."
     ),
     version="1.0.0",
 )
 
 
 class BearerTokenMiddleware:
-    """Protège les routes MCP avec un jeton Bearer partagé."""
+    """Protect MCP routes with a shared Bearer token."""
 
     def __init__(self, app: Any) -> None:
         self.app = app
@@ -62,37 +91,15 @@ class BearerTokenMiddleware:
             await self.app(scope, receive, send)
             return
 
-        headers = dict(scope.get("headers", []))
-        authorization = headers.get(b"authorization", b"").decode("latin-1")
-        supplied = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
-        if not supplied or not hmac.compare_digest(supplied, MCP_TOKEN):
-            response = JSONResponse({"error": "Authentification requise."}, status_code=401)
+        # Compare bytes: hmac.compare_digest raises TypeError on non-ASCII str.
+        authorization = dict(scope.get("headers", [])).get(b"authorization", b"")
+        scheme, _, supplied = authorization.partition(b" ")
+        if scheme.lower() != b"bearer" or not hmac.compare_digest(supplied.strip(), MCP_TOKEN):
+            response = JSONResponse({"error": "Authentication required."}, status_code=401)
             await response(scope, receive, send)
             return
 
         await self.app(scope, receive, send)
-
-
-def fetch_json(base_url: str, path: str, api_key: str, params: dict[str, Any] | None = None,
-               jellyfin: bool = False) -> Any:
-    query = urlencode({key: value for key, value in (params or {}).items() if value is not None})
-    url = f"{base_url}/{path.lstrip('/')}"
-    if query:
-        url = f"{url}?{query}"
-    headers = {"Accept": "application/json"}
-    if jellyfin:
-        headers["X-Emby-Token"] = api_key
-    else:
-        headers["X-Api-Key"] = api_key
-
-    request = Request(url, headers=headers, method="GET")
-    try:
-        with urlopen(request, timeout=15) as response:
-            return json.loads(response.read())
-    except HTTPError as error:
-        raise RuntimeError(f"Le service multimédia a répondu avec le statut HTTP {error.code}.") from None
-    except (TimeoutError, URLError, json.JSONDecodeError):
-        raise RuntimeError("Le service multimédia est indisponible ou a renvoyé une réponse invalide.") from None
 
 
 def normalized(value: Any) -> str:
@@ -100,138 +107,115 @@ def normalized(value: Any) -> str:
 
 
 def limit_value(limit: int) -> int:
-    return max(1, min(int(limit), 100))
-
-
-def movie_records() -> list[dict[str, Any]]:
-    return fetch_json(RADARR_URL, "/api/v3/movie", RADARR_API_KEY)
-
-
-def series_records() -> list[dict[str, Any]]:
-    return fetch_json(SONARR_URL, "/api/v3/series", SONARR_API_KEY)
+    return max(1, min(limit, 100))
 
 
 @lru_cache(maxsize=1)
 def jellyfin_server_id() -> str | None:
-    info = fetch_json(JELLYFIN_URL, "/System/Info/Public", JELLYFIN_API_KEY, jellyfin=True)
-    return info.get("Id")
+    return JELLYFIN.get("/System/Info/Public").get("Id")
 
 
-def movie_summary(item: dict[str, Any]) -> dict[str, Any]:
+def common_summary(item: dict[str, Any]) -> dict[str, Any]:
     return {
         "title": item.get("title"),
         "year": item.get("year"),
         "status": item.get("status"),
         "monitored": item.get("monitored"),
-        "available": bool(item.get("hasFile")),
         "overview": item.get("overview"),
         "genres": item.get("genres", []),
     }
+
+
+def movie_summary(item: dict[str, Any]) -> dict[str, Any]:
+    return {**common_summary(item), "available": bool(item.get("hasFile"))}
 
 
 def series_summary(item: dict[str, Any]) -> dict[str, Any]:
     statistics = item.get("statistics") or {}
     return {
-        "title": item.get("title"),
-        "year": item.get("year"),
-        "status": item.get("status"),
-        "monitored": item.get("monitored"),
+        **common_summary(item),
         "available_episodes": statistics.get("episodeFileCount", 0),
         "total_episodes": statistics.get("totalEpisodeCount", 0),
-        "overview": item.get("overview"),
-        "genres": item.get("genres", []),
     }
 
 
-def to_json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, indent=2)
-
-
-@mcp.tool()
-def search_movies(query: str, limit: int = 20) -> str:
-    """Recherche des films dans la bibliothèque Radarr par titre."""
+def list_library(
+    service: Service, path: str, summary: Callable[[dict[str, Any]], dict[str, Any]],
+    is_available: Callable[[dict[str, Any]], bool],
+    query: str, limit: int, offset: int, only_available: bool,
+) -> str:
+    items = service.get(path)
     term = normalized(query)
-    matches = [item for item in movie_records() if term in normalized(item.get("title"))]
-    matches.sort(key=lambda item: (normalized(item.get("title")), item.get("year") or 0))
-    return to_json([movie_summary(item) for item in matches[:limit_value(limit)]])
-
-
-@mcp.tool()
-def list_movies(limit: int = 50, offset: int = 0, only_available: bool = False) -> str:
-    """Liste les films Radarr, avec pagination et filtre de disponibilité."""
-    items = movie_records()
+    if term:
+        items = [item for item in items if term in normalized(item.get("title"))]
     if only_available:
-        items = [item for item in items if item.get("hasFile")]
-    items.sort(key=lambda item: normalized(item.get("title")))
-    start = max(0, int(offset))
+        items = [item for item in items if is_available(item)]
+    items.sort(key=lambda item: (normalized(item.get("title")), item.get("year") or 0))
+    start = max(0, offset)
     page = items[start:start + limit_value(limit)]
-    return to_json({"total": len(items), "offset": start, "items": [movie_summary(item) for item in page]})
+    return json.dumps(
+        {"total": len(items), "offset": start, "items": [summary(item) for item in page]},
+        ensure_ascii=False, indent=2,
+    )
 
 
 @mcp.tool()
-def search_series(query: str, limit: int = 20) -> str:
-    """Recherche des séries dans la bibliothèque Sonarr par titre."""
-    term = normalized(query)
-    matches = [item for item in series_records() if term in normalized(item.get("title"))]
-    matches.sort(key=lambda item: (normalized(item.get("title")), item.get("year") or 0))
-    return to_json([series_summary(item) for item in matches[:limit_value(limit)]])
+def list_movies(query: str = "", limit: int = 20, offset: int = 0, only_available: bool = False) -> str:
+    """List Radarr movies, optionally filtered by title substring and availability. Paginated."""
+    return list_library(
+        RADARR, "/api/v3/movie", movie_summary, lambda item: bool(item.get("hasFile")),
+        query, limit, offset, only_available,
+    )
 
 
 @mcp.tool()
-def list_series(limit: int = 50, offset: int = 0, only_available: bool = False) -> str:
-    """Liste les séries Sonarr, avec pagination et filtre de disponibilité."""
-    items = series_records()
-    if only_available:
-        items = [item for item in items if (item.get("statistics") or {}).get("episodeFileCount", 0) > 0]
-    items.sort(key=lambda item: normalized(item.get("title")))
-    start = max(0, int(offset))
-    page = items[start:start + limit_value(limit)]
-    return to_json({"total": len(items), "offset": start, "items": [series_summary(item) for item in page]})
+def list_series(query: str = "", limit: int = 20, offset: int = 0, only_available: bool = False) -> str:
+    """List Sonarr series, optionally filtered by title substring and availability. Paginated."""
+    return list_library(
+        SONARR, "/api/v3/series", series_summary,
+        lambda item: (item.get("statistics") or {}).get("episodeFileCount", 0) > 0,
+        query, limit, offset, only_available,
+    )
+
+
+def watch_url(item_id: str | None) -> str | None:
+    server_id = jellyfin_server_id() if JELLYFIN_PUBLIC_URL else None
+    if not (item_id and server_id):
+        return None
+    return f"{JELLYFIN_PUBLIC_URL}/web/index.html#!/details?id={item_id}&serverId={server_id}"
 
 
 @mcp.tool()
 def search_jellyfin(query: str, media_type: str = "all", limit: int = 20) -> str:
-    """Recherche les films et séries disponibles dans Jellyfin."""
-    item_types = {
-        "movie": "Movie",
-        "series": "Series",
-        "all": "Movie,Series",
-    }
+    """Search for movies and series available in Jellyfin."""
+    item_types = {"movie": "Movie", "series": "Series", "all": "Movie,Series"}
     selected_type = normalized(media_type)
     if selected_type not in item_types:
-        raise ValueError("media_type doit valoir all, movie ou series.")
+        raise ValueError("media_type must be 'all', 'movie', or 'series'.")
 
-    result = fetch_json(
-        JELLYFIN_URL,
-        "/Items",
-        JELLYFIN_API_KEY,
-        params={
-            "searchTerm": query,
-            "IncludeItemTypes": item_types[selected_type],
-            "Recursive": "true",
-            "Limit": limit_value(limit),
-            "Fields": "Overview,Genres,ProductionYear,DateCreated",
-        },
-        jellyfin=True,
-    )
-    server_id = jellyfin_server_id() if JELLYFIN_PUBLIC_URL else None
-    items = []
-    for item in result.get("Items", []):
-        item_id = item.get("Id")
-        item_type = item.get("Type")
-        items.append({
+    result = JELLYFIN.get("/Items", {
+        "searchTerm": query,
+        "IncludeItemTypes": item_types[selected_type],
+        "Recursive": "true",
+        "Limit": limit_value(limit),
+        "Fields": "Overview,Genres,ProductionYear,DateCreated",
+    })
+    items = [
+        {
             "title": item.get("Name"),
             "year": item.get("ProductionYear"),
-            "type": item_type,
+            "type": item.get("Type"),
             "overview": item.get("Overview"),
             "genres": item.get("Genres", []),
-            "jellyfin_id": item_id,
-            "watch_url": (
-                f"{JELLYFIN_PUBLIC_URL}/web/index.html#!/details?id={item_id}&serverId={server_id}"
-                if JELLYFIN_PUBLIC_URL and item_id and server_id else None
-            ),
-        })
-    return to_json({"total": result.get("TotalRecordCount", len(items)), "items": items})
+            "jellyfin_id": item.get("Id"),
+            "watch_url": watch_url(item.get("Id")),
+        }
+        for item in result.get("Items", [])
+    ]
+    return json.dumps(
+        {"total": result.get("TotalRecordCount", len(items)), "items": items},
+        ensure_ascii=False, indent=2,
+    )
 
 
 async def health(_: Any) -> Response:
