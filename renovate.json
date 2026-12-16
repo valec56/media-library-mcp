@@ -1,0 +1,23 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "docker:pinDigests",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "timezone": "Europe/Paris",
+  "schedule": ["* 4-9 * * *"],
+  "prCreation": "immediate",
+  "labels": ["dependencies"],
+  "minimumReleaseAge": "3 days",
+  "pip-compile": {
+    "managerFilePatterns": ["/^requirements\\.txt$/"]
+  },
+  "packageRules": [
+    {
+      "matchUpdateTypes": ["major"],
+      "addLabels": ["major-update"],
+      "minimumReleaseAge": "7 days"
+    }
+  ]
+}
