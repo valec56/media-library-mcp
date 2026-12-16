@@ -5,6 +5,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+LABEL org.opencontainers.image.source="https://github.com/valec56/media-library-mcp"
+
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
