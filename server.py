@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import logging
 import os
 from collections.abc import Callable
 from contextlib import asynccontextmanager
@@ -20,6 +21,9 @@ from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Mount, Route
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger("media-library")
 
 
 def required_env(name: str) -> str:
@@ -40,6 +44,7 @@ JELLYFIN_PUBLIC_URL = os.environ.get("JELLYFIN_PUBLIC_URL", "").rstrip("/")
 class Service:
     """A backend HTTP API, authenticated by an API key sent in a header."""
 
+    name: str
     url: str
     key: str
     header: str
@@ -52,13 +57,17 @@ class Service:
             with urlopen(request, timeout=15) as response:
                 return json.loads(response.read())
         except HTTPError as error:
+            # Log the service and status only: never the URL (search terms) or the API key.
+            logger.warning("%s returned HTTP %s for %s", self.name, error.code, path)
             raise RuntimeError(f"The media service returned HTTP status {error.code}.") from None
-        except (TimeoutError, URLError, json.JSONDecodeError):
+        except (TimeoutError, URLError, json.JSONDecodeError) as error:
+            logger.warning("%s unavailable or invalid response for %s: %s", self.name, path, type(error).__name__)
             raise RuntimeError("The media service is unavailable or returned an invalid response.") from None
 
 
 def service_from_env(name: str, default_url: str, header: str) -> Service:
     return Service(
+        name=name.lower(),
         url=os.environ.get(f"{name}_URL", default_url).rstrip("/"),
         key=required_env(f"{name}_API_KEY"),
         header=header,
