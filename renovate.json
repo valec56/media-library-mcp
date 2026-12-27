@@ -18,6 +18,12 @@
       "matchUpdateTypes": ["major"],
       "addLabels": ["major-update"],
       "minimumReleaseAge": "7 days"
+    },
+    {
+      "matchPackageNames": ["mcp", "mcp-types"],
+      "groupName": "mcp and mcp-types",
+      "groupSlug": "mcp",
+      "separateMajorMinor": false
     }
   ]
 }
