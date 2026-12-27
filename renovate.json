@@ -29,6 +29,12 @@
       "matchDatasources": ["docker"],
       "matchPackageNames": ["public.ecr.aws/docker/library/python"],
       "minimumReleaseAge": null
+    },
+    {
+      "matchPackageNames": ["httpx2", "httpcore2"],
+      "groupName": "httpx2 and httpcore2",
+      "groupSlug": "httpx2-httpcore2",
+      "separateMajorMinor": false
     }
   ]
 }
