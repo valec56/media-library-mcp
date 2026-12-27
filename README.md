@@ -69,7 +69,7 @@ gh attestation verify oci://ghcr.io/valec56/media-library-mcp:<version> --owner 
 Direct dependencies are listed in `requirements.in`; `requirements.txt` is the generated, hash-pinned lock file used by the image. Regenerate it with:
 
 ```sh
-uv pip compile requirements.in --generate-hashes --python-version=3.15 --universal --output-file=requirements.txt
+uv pip compile requirements.in --generate-hashes --python-version=3.15.3 --universal --output-file=requirements.txt
 ```
 
 Keep `--python-version` aligned with the Python version in the `Dockerfile`.
