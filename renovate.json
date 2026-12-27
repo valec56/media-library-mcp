@@ -18,6 +18,17 @@
       "matchUpdateTypes": ["major"],
       "addLabels": ["major-update"],
       "minimumReleaseAge": "7 days"
+    },
+    {
+      "matchPackageNames": ["mcp", "mcp-types"],
+      "groupName": "mcp and mcp-types",
+      "groupSlug": "mcp",
+      "separateMajorMinor": false
+    },
+    {
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["public.ecr.aws/docker/library/python"],
+      "minimumReleaseAge": null
     }
   ]
 }
