@@ -1,7 +1,7 @@
 # Plan d'implémentation : Statut de lecture & Continue Watching
 
 **Branche :** `feature/watch-status-continue-watching`
-**Date :** 2025-01-27
+**Date :** 2026-12-29
 
 ---
 
@@ -10,7 +10,7 @@
 Ajout de trois fonctionnalités au MCP Media Library :
 
 1. **Date de création / disponibilité** dans la bibliothèque (Radarr, Sonarr, Jellyfin)
-2. **Statut de lecture** (vu / non vu) via Jellyfin
+2. **Statut de lecture** (tous / vus / non vus) via Jellyfin, pour un utilisateur donné
 3. **Continue Watching** — liste des médias en cours de lecture
 
 ---
@@ -73,62 +73,48 @@ items = [
 
 ## Phase 2 : Statut de lecture (vu / non vu)
 
-### Prérequis
-- Nouvelle variable d'environnement : `JELLYFIN_USER_ID` (optionnel)
+### Contrat
 
-### Nouvelle fonction helper
+- Le statut de lecture est exclusivement fourni par Jellyfin. Ne pas tenter de le joindre aux listes Radarr/Sonarr et ne pas ajouter de filtre de lecture à `list_movies` ou `list_series`.
+- Les outils Jellyfin acceptent le **nom d'utilisateur Jellyfin** comme paramètre. L'agent demande ce nom à l'utilisateur quand il a besoin d'un statut personnel ou de Continue Watching, puis le transmet à l'outil.
+- `search_jellyfin` accepte un filtre `played_status` avec les valeurs `all` (défaut), `played` et `unplayed`. Les valeurs `played`/`unplayed` exigent un nom d'utilisateur.
+- Si `search_jellyfin` reçoit un nom d'utilisateur avec `played_status="all"`, chaque résultat expose son statut `played`. Sans nom d'utilisateur, ce champ vaut `null` (inconnu), jamais `false`.
+- `get_continue_watching` exige un nom d'utilisateur.
+
+### Résolution du nom d'utilisateur
 
 ```python
-@lru_cache(maxsize=1)
-def jellyfin_user_id() -> str | None:
-    """Return the configured Jellyfin user ID, or None if not set."""
-    user_id = os.environ.get("JELLYFIN_USER_ID", "").strip()
-    if not user_id:
-        return None
-    # Validate the user exists
-    try:
-        users = JELLYFIN.get("/Users")
-        for user in users:
-            if user.get("Id") == user_id:
-                return user_id
-    except RuntimeError:
-        pass
-    return None
+def jellyfin_user_id(username: str) -> str:
+    """Resolve an exact Jellyfin username to its ID or raise a clear error."""
+    requested = normalized(username)
+    if not requested:
+        raise ValueError("A Jellyfin username is required for watch status.")
+    users = JELLYFIN.get("/Users")
+    matches = [user for user in users if normalized(user.get("Name")) == requested]
+    if not matches:
+        raise ValueError("No Jellyfin user matches the supplied username.")
+    if len(matches) > 1:
+        raise ValueError("The Jellyfin username is ambiguous; use an exact unique username.")
+    return matches[0]["Id"]
 ```
+
+La résolution est insensible à la casse mais exige une égalité complète du nom. Ne pas mettre en cache le résultat dans cette version : les outils peuvent être appelés pour différents utilisateurs. Une panne API doit remonter comme erreur de service (ne pas la convertir en « utilisateur inconnu »).
 
 ### Modifications
 
-#### 2a. `list_movies` / `list_series`
+#### `search_jellyfin`
 
-Ajouter un paramètre optionnel `include_played: bool = False` :
+Ajouter `username: str = ""` et `played_status: str = "all"` à la signature. Résoudre l'utilisateur lorsque `username` est fourni. Pour `played_status` différent de `all`, envoyer `Filters=IsPlayed` ou `Filters=IsUnplayed` sur la requête utilisateur `/Users/{userId}/Items`, en conservant les paramètres de recherche existants. Pour `all` avec un utilisateur, utiliser également la route utilisateur afin que `UserData` corresponde à la personne demandée. Sans utilisateur, conserver `/Items` et retourner `played: null`.
 
-```python
-@mcp.tool()
-def list_movies(
-    query: str = "",
-    limit: int = 20,
-    offset: int = 0,
-    only_available: bool = False,
-    include_played: bool = False,
-) -> str:
-    """List Radarr movies, optionally filtered by title, availability, and watch status."""
-    # ... existing logic ...
-    # If include_played, fetch played item IDs from Jellyfin and enrich results
-```
-
-#### 2b. `search_jellyfin`
-
-Ajouter le champ `played` dans le mapping :
+Le mapping doit rendre explicite l'absence de données utilisateur :
 
 ```python
-"played": item.get("UserData", {}).get("Played", False),  # NOUVEAU
+"played": (item.get("UserData") or {}).get("Played") if username else None,
 ```
 
-### Nouvelle variable d'environnement
+Valider `played_status` avant tout appel réseau. Les valeurs admises sont `all`, `played`, `unplayed` (après `normalized`).
 
-```
-JELLYFIN_USER_ID=xxx  # Optionnel, active les infos de lecture
-```
+Il n'y a pas de variable `JELLYFIN_USER_ID` : le nom d'utilisateur est fourni à l'exécution par l'agent, selon la demande de l'utilisateur final.
 
 ---
 
@@ -147,6 +133,7 @@ GET /Users/{userId}/Items?Filters=IsResumable&IncludeItemTypes=Movie,Episode&Rec
 ```python
 @mcp.tool()
 def get_continue_watching(
+    username: str,
     media_type: str = "all",  # "all", "movie", "series"
     limit: int = 20,
 ) -> str:
@@ -174,11 +161,9 @@ def get_continue_watching(
 
 ```python
 @mcp.tool()
-def get_continue_watching(media_type: str = "all", limit: int = 20) -> str:
+def get_continue_watching(username: str, media_type: str = "all", limit: int = 20) -> str:
     """List media currently being watched (Continue Watching in Jellyfin)."""
-    user_id = jellyfin_user_id()
-    if not user_id:
-        raise ValueError("JELLYFIN_USER_ID must be configured to use continue watching.")
+    user_id = jellyfin_user_id(username)
 
     item_types = {"movie": "Movie", "series": "Episode", "all": "Movie,Episode"}
     selected_type = normalized(media_type)
@@ -190,7 +175,7 @@ def get_continue_watching(media_type: str = "all", limit: int = 20) -> str:
         "IncludeItemTypes": item_types[selected_type],
         "Recursive": "true",
         "Limit": limit_value(limit),
-        "Fields": "Overview,Genres,ProductionYear,DateCreated",
+        "Fields": "Overview,Genres,ProductionYear,DateCreated,SeriesName,ParentIndexNumber,IndexNumber,RunTimeTicks",
     })
 
     items = [
@@ -200,6 +185,10 @@ def get_continue_watching(media_type: str = "all", limit: int = 20) -> str:
             "jellyfin_id": item.get("Id"),
             "watch_url": watch_url(item.get("Id")),
             "played_percentage": (item.get("UserData", {}).get("PlayedPercentage", 0)),
+            "series_name": item.get("SeriesName"),
+            "season_number": item.get("ParentIndexNumber"),
+            "episode_number": item.get("IndexNumber"),
+            "playback_position_ticks": (item.get("UserData") or {}).get("PlaybackPositionTicks", 0),
         }
         for item in result.get("Items", [])
     ]
@@ -235,9 +224,11 @@ def test_get_continue_watching(monkeypatch):
     pass
 
 def test_played_status_filtering(monkeypatch):
-    """Vérifie le filtrage par statut de lecture."""
+    """Vérifie les modes all/played/unplayed et le contexte utilisateur."""
     pass
 ```
+
+Ajouter aussi des cas pour : nom absent/inconnu, erreurs Jellyfin propagées, `UserData` absent (`played: null`), statut invalide sans requête réseau, recherche de tous/vus/non vus, Continue Watching vide, pagination/limite et métadonnées d'épisode. Vérifier que Radarr/Sonarr ne reçoivent aucun paramètre ni enrichissement de statut de lecture.
 
 ---
 
@@ -246,15 +237,15 @@ def test_played_status_filtering(monkeypatch):
 | Ordre | Phase | Complexité | Temps estimé |
 |-------|-------|------------|--------------|
 | 1 | Phase 1 — Dates | Facile | 15 min |
-| 2 | Phase 3 — Continue Watching | Moyen | 30 min |
-| 3 | Phase 2 — Statut de lecture | Complexe | 45 min |
-| 4 | Phase 4 — Tests | — | 30 min |
+| 2 | Phase 2 — Statut de lecture et résolution utilisateur | Moyen | 40 min |
+| 3 | Phase 3 — Continue Watching | Moyen | 30 min |
+| 4 | Phase 4 — Tests et README | — | 40 min |
 
 ---
 
 ## Notes techniques
 
-- **Radarr/Sonarr** ne gèrent pas le statut de lecture — c'est Jellyfin qui le fait
-- Le statut "vu" doit être joint entre Radarr/Sonarr (pour la liste) et Jellyfin (pour l'info `Played`)
-- `JELLYFIN_USER_ID` est optionnel : si non configuré, les fonctionnalités de lecture sont désactivées
-- L'API Jellyfin `/Users/{userId}/Items` avec `Filters=IsResumable` retourne les médias en cours de lecture
+- **Radarr/Sonarr** ne gèrent pas le statut de lecture : il reste une capacité Jellyfin, accessible via `search_jellyfin` et `get_continue_watching`.
+- Le nom demandé à l'utilisateur final sert à sélectionner le profil Jellyfin dont les données `UserData` sont lues.
+- L'API Jellyfin `/Users/{userId}/Items` avec `Filters=IsResumable` retourne les médias en cours de lecture ; inclure les données de reprise et les informations de série/épisode nécessaires à une réponse exploitable.
+- Mettre à jour le README : paramètres des outils, sens des filtres, nom d'utilisateur requis pour les filtres personnels et Continue Watching, absence de statut (`null`) sans utilisateur. Aucune nouvelle variable d'environnement n'est nécessaire.
